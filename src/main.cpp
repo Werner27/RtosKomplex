@@ -3,10 +3,14 @@
 #include "AnalogTask.h"
 #include "DisplayTask.h"
 
-// Minimaler Setup / Loop: nur Objektinitialisierung und Idle loop
-LEDTask ledTask;
-AnalogTask analogTask;
-DisplayTask displayTask(&ledTask, &analogTask);
+/// LEDTask: stack 4KB, prio 1, core 1
+LEDTask ledTask(18, 4096, 1, 1);
+
+// AnalogTask: stack 8KB, prio 2, core 1
+AnalogTask analogTask(4, 8192, 2, 1);
+
+// DisplayTask: stack 12KB, prio 3, core 0 (höchste Priorität / größter Stack)
+DisplayTask displayTask(&ledTask, &analogTask, 21, 22, 0x3C, 12288, 3, 0);
 
 void setup() {
   Serial.begin(115200);

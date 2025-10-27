@@ -3,29 +3,43 @@
 #include "FS.h"
 #include "LittleFS.h"
 
-AnalogTask::AnalogTask(int adcPin): _adcPin(adcPin), _taskHandle(nullptr),
-  _cycleMs(500), _convFactor(1.0f), _unit("V"), _recordEnabled(false),
-  _lastValue(0.0f), _lastTimestampMs(0),
-  _currentFileIndex(0), _maxLinesPerFile(1000), _linesInCurrentFile(0)
+AnalogTask::AnalogTask(int adcPin, uint32_t stackSize, UBaseType_t prio, BaseType_t core)
+  : TaskBase("AnalogTask", stackSize, prio, core),
+    _adcPin(adcPin), _cycleMs(500), _convFactor(1.0f), _unit("V"),
+    _recordEnabled(false), _lastValue(0.0f), _lastTimestampMs(0),
+    _currentFileIndex(0), _maxLinesPerFile(1000), _linesInCurrentFile(0)
 {
-  _mutex = xSemaphoreCreateMutex();
 }
 
-AnalogTask::~AnalogTask() {
-  if (_taskHandle) vTaskDelete(_taskHandle);
-  if (_mutex) vSemaphoreDelete(_mutex);
-  LittleFS.end();
-}
-
-void AnalogTask::begin() {
-  // ADC-Pin konfigurieren
-  // GPIO4 ist ADC1_CH0 auf ESP32 (abhängig von Board/Variant)
-  analogReadResolution(12); // 0..4095
-  analogSetPinAttenuation(_adcPin, ADC_11db); // erweitert Messbereich bis ~3.3V
+void AnalogTask::taskLoop() {
+  analogReadResolution(12);
+  analogSetPinAttenuation(_adcPin, ADC_11db);
 
   initFileSystem();
 
-  xTaskCreatePinnedToCore(AnalogTask::taskEntry, "AnalogTask", 8192, this, 1, &_taskHandle, 1);
+  TickType_t lastWake = xTaskGetTickCount();
+
+  while (_running) {
+    lock();
+    uint32_t localCycle = _cycleMs;
+    bool rec = _recordEnabled;
+    float factor = _convFactor;
+    unlock();
+
+    int raw = analogRead(_adcPin);
+    float voltage = (raw / 4095.0f) * 3.3f;
+    float phys = voltage * factor;
+    uint64_t ts = (uint64_t)(esp_timer_get_time() / 1000ULL);
+
+    lock();
+    _lastValue = phys;
+    _lastTimestampMs = ts;
+    unlock();
+
+    if (rec) appendCsvLine(ts, phys);
+
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(localCycle));
+  }
 }
 
 void AnalogTask::initFileSystem() {
@@ -33,21 +47,16 @@ void AnalogTask::initFileSystem() {
     Serial.println("LittleFS Mount failed");
     return;
   }
-  // check existing files and set index
-  // we'll use names: /log0.csv and /log1.csv
-  if (!LittleFS.exists("/log0.csv")) {
-    File f = LittleFS.open("/log0.csv", "w");
-    if (f) f.close();
+  for (int i = 0; i < 2; ++i) {
+    String p = String("/log") + i + ".csv";
+    if (!LittleFS.exists(p)) {
+      File f = LittleFS.open(p, "w");
+      if (f) f.close();
+    }
   }
-  if (!LittleFS.exists("/log1.csv")) {
-    File f = LittleFS.open("/log1.csv", "w");
-    if (f) f.close();
-  }
-  // count lines in current file 0 at start
   _currentFileIndex = 0;
-  // count lines quickly (costly on large files) - simple approach: read once at boot
-  File f = LittleFS.open((_currentFileIndex==0?"/log0.csv":"/log1.csv"), "r");
   _linesInCurrentFile = 0;
+  File f = LittleFS.open("/log0.csv", "r");
   if (f) {
     while (f.available()) {
       String line = f.readStringUntil('\n');
@@ -57,61 +66,20 @@ void AnalogTask::initFileSystem() {
   }
 }
 
-void AnalogTask::taskEntry(void *param) {
-  AnalogTask *self = static_cast<AnalogTask*>(param);
-  self->taskLoop();
-  vTaskDelete(nullptr);
-}
-
-void AnalogTask::taskLoop() {
-  TickType_t lastWake = xTaskGetTickCount();
-  while (true) {
-    uint32_t localCycle;
-    xSemaphoreTake(_mutex, portMAX_DELAY);
-    localCycle = _cycleMs;
-    xSemaphoreGive(_mutex);
-
-    // ADC lesen
-    int raw = analogRead(_adcPin);
-    // 12-bit (0..4095), Vref ~3.3V on many dev boards; better to use calibration in real projects
-    float voltage = (raw / 4095.0f) * 3.3f;
-    float phys = voltage * _convFactor;
-
-    uint64_t ts = (uint64_t) (esp_timer_get_time() / 1000ULL); // ms
-
-    xSemaphoreTake(_mutex, portMAX_DELAY);
-    _lastValue = phys;
-    _lastTimestampMs = ts;
-    bool rec = _recordEnabled;
-    xSemaphoreGive(_mutex);
-
-    if (rec) {
-      appendCsvLine(ts, phys);
-    }
-
-    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(localCycle));
-  }
-}
-
 void AnalogTask::appendCsvLine(uint64_t ts, float val) {
-  // rotate files when lines exceed threshold
-  String path = String("/log") + String(_currentFileIndex) + ".csv";
-
+  String path = String("/log") + _currentFileIndex + ".csv";
   File f = LittleFS.open(path, "a");
   if (!f) {
     Serial.println("Failed to open csv for append");
     return;
   }
-  // CSV: timestamp(ms);value
   f.printf("%llu,%.6f\n", (unsigned long long)ts, val);
   f.close();
 
   _linesInCurrentFile++;
   if (_linesInCurrentFile >= _maxLinesPerFile) {
-    // switch file
     _currentFileIndex = (_currentFileIndex + 1) % 2;
-    // truncate next file
-    String nextPath = String("/log") + String(_currentFileIndex) + ".csv";
+    String nextPath = String("/log") + _currentFileIndex + ".csv";
     File nf = LittleFS.open(nextPath, "w");
     if (nf) nf.close();
     _linesInCurrentFile = 0;
@@ -119,30 +87,29 @@ void AnalogTask::appendCsvLine(uint64_t ts, float val) {
 }
 
 void AnalogTask::setCycleMs(uint32_t ms) {
-  xSemaphoreTake(_mutex, portMAX_DELAY);
+  lock();
   _cycleMs = ms;
-  xSemaphoreGive(_mutex);
+  unlock();
 }
 
 void AnalogTask::setConversion(float factor, const std::string &unit) {
-  xSemaphoreTake(_mutex, portMAX_DELAY);
+  lock();
   _convFactor = factor;
   _unit = unit;
-  xSemaphoreGive(_mutex);
+  unlock();
 }
 
 void AnalogTask::enableRecording(bool enable) {
-  xSemaphoreTake(_mutex, portMAX_DELAY);
+  lock();
   _recordEnabled = enable;
-  xSemaphoreGive(_mutex);
+  unlock();
 }
 
 bool AnalogTask::getLatestValue(uint64_t &timestampMs, float &value, std::string &unitOut) {
-  bool ok = true;
-  xSemaphoreTake(_mutex, 10 / portTICK_PERIOD_MS);
+  lock();
   timestampMs = _lastTimestampMs;
   value = _lastValue;
   unitOut = _unit;
-  xSemaphoreGive(_mutex);
-  return ok;
+  unlock();
+  return true;
 }
